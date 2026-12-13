@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Detached DOM memory leak</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f1ea;
+      --ink: #1c1915;
+      --muted: #5c564c;
+      --panel: #fffdf8;
+      --line: #e4dccf;
+      --leak: #9a3412;
+      --leak-bg: #fff1e8;
+      --clean: #14532d;
+      --clean-bg: #ecf8f0;
+      --button: #1c1915;
+      --button-ink: #fffdf8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141210;
+        --ink: #f4f1ea;
+        --muted: #b7aea0;
+        --panel: #1e1b17;
+        --line: #3a342c;
+        --leak: #fdba74;
+        --leak-bg: #2a1810;
+        --clean: #86efac;
+        --clean-bg: #102118;
+        --button: #f4f1ea;
+        --button-ink: #1c1915;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 16px/1.45 "Iowan Old Style", Palatino, Georgia, serif;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 32px 20px 48px;
+    }
+    h1 { font-size: 1.75rem; line-height: 1.2; margin: 0 0 8px; }
+    h2 { font-size: 1.15rem; margin: 0; }
+    p { margin: 0; }
+    .lede { color: var(--muted); max-width: 62ch; }
+    .steps {
+      margin: 20px 0 28px;
+      padding-left: 1.2rem;
+      color: var(--muted);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 760px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 16px;
+      min-width: 0;
+    }
+    section.leak { background: var(--leak-bg); }
+    section.clean { background: var(--clean-bg); }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 12px 0;
+    }
+    button {
+      font: 14px/1.2 ui-sans-serif, system-ui, sans-serif;
+      background: var(--button);
+      color: var(--button-ink);
+      border: 0;
+      border-radius: 999px;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button:focus-visible {
+      outline: 2px solid var(--ink);
+      outline-offset: 2px;
+    }
+    .meta {
+      font: 13px/1.4 ui-sans-serif, system-ui, sans-serif;
+      color: var(--muted);
+      min-height: 2.8em;
+    }
+    .meta strong { color: var(--ink); font-weight: 650; }
+    ul {
+      list-style: none;
+      margin: 12px 0 0;
+      padding: 0;
+      max-height: 240px;
+      overflow: auto;
+    }
+    li {
+      font: 14px/1.3 ui-sans-serif, system-ui, sans-serif;
+      padding: 8px 10px;
+      border-top: 1px solid var(--line);
+      cursor: pointer;
+    }
+    code {
+      font: 13px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Detached nodes that stay alive</h1>
+    <p class="lede">
+      Add items, remove them from the page, then compare heap snapshots.
+      The leaky list keeps every removed node. The clean list does not.
+    </p>
+    <ol class="steps">
+      <li>Memory → Heap snapshot. Take a snapshot.</li>
+      <li>Add several leaky items, then remove them all from the DOM. Take a second snapshot.</li>
+      <li>Switch the second snapshot to Comparison. Filter for Detached. Repeat with the clean list and those rows stay gone.</li>
+    </ol>
+
+    <div class="grid">
+      <section class="leak" aria-labelledby="leak-title">
+        <h2 id="leak-title">Leaky list</h2>
+        <div class="toolbar">
+          <button id="leak-add" type="button">Add item</button>
+          <button id="leak-add-5" type="button">Add 5</button>
+          <button id="leak-remove" type="button">Remove from DOM</button>
+          <button id="leak-remove-all" type="button">Remove all from DOM</button>
+        </div>
+        <p class="meta" id="leak-meta"></p>
+        <ul id="leak-list"></ul>
+      </section>
+
+      <section class="clean" aria-labelledby="clean-title">
+        <h2 id="clean-title">Clean list</h2>
+        <div class="toolbar">
+          <button id="clean-add" type="button">Add item</button>
+          <button id="clean-add-5" type="button">Add 5</button>
+          <button id="clean-remove" type="button">Remove from DOM</button>
+          <button id="clean-remove-all" type="button">Remove all from DOM</button>
+        </div>
+        <p class="meta" id="clean-meta"></p>
+        <ul id="clean-list"></ul>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    // ~1.5 MB of unique strings. Each item closes over its own array.
+    function makePayload(id) {
+      var chunks = new Array(1536);
+      for (var i = 0; i < chunks.length; i++) {
+        chunks[i] = id + ":" + i + ":" + new Array(1024).join("x");
+      }
+      return chunks;
+    }
+
+    // LEAK: script-global array. It is never cleared, so it stays a GC root
+    // for every node, handler, and payload pushed into it.
+    var leakedItems = [];
+    globalThis.leakedItems = leakedItems;
+
+    var leakList = document.getElementById("leak-list");
+    var leakMeta = document.getElementById("leak-meta");
+    var leakSeq = 0;
+
+    function addLeaky() {
+      var id = ++leakSeq;
+      var payload = makePayload(id);
+      var li = document.createElement("li");
+      li.textContent = "Leaky item " + id + " (click)";
+      function onClick() {
+        // Closes over `payload` (~1.5 MB). The listener keeps that array
+        // alive for as long as anything keeps this node alive.
+        leakMeta.textContent = "Item " + id + " still retains " + payload.length + " chunks.";
+      }
+      li.addEventListener("click", onClick);
+      leakList.appendChild(li);
+      // LEAK: the entry outlives the node on the page. Removing the <li>
+      // later does not drop this reference, and onClick is never removed.
+      leakedItems.push({ node: li, payload: payload, onClick: onClick });
+      renderLeakMeta();
+    }
+
+    function detachLeaky(li) {
+      li.remove();
+      // LEAK: the node is gone from the document, but leakedItems still
+      // holds it, its click handler, and the closed-over payload.
+      // No splice. No removeEventListener. The detached <li> stays retained.
+    }
+
+    function renderLeakMeta() {
+      leakMeta.innerHTML = "On the page: <strong>" + leakList.children.length +
+        "</strong>. Still retained in <code>leakedItems</code>: <strong>" +
+        leakedItems.length + "</strong>.";
+    }
+
+    document.getElementById("leak-add").addEventListener("click", addLeaky);
+    document.getElementById("leak-add-5").addEventListener("click", function () {
+      for (var i = 0; i < 5; i++) addLeaky();
+    });
+    document.getElementById("leak-remove").addEventListener("click", function () {
+      var li = leakList.lastElementChild;
+      if (li) detachLeaky(li);
+      renderLeakMeta();
+    });
+    document.getElementById("leak-remove-all").addEventListener("click", function () {
+      while (leakList.firstChild) detachLeaky(leakList.firstChild);
+      renderLeakMeta();
+    });
+    renderLeakMeta();
+
+    // Not a leak: payloads are values in a WeakMap keyed by the element.
+    // A WeakMap does not keep its keys alive. Nothing else stores the node,
+    // so after remove() the detached <li>, its listener, and the payload
+    // are all unreachable and the next heap snapshot can collect them.
+    var cleanPayloads = new WeakMap();
+    var cleanList = document.getElementById("clean-list");
+    var cleanMeta = document.getElementById("clean-meta");
+    var cleanSeq = 0;
+
+    function addClean() {
+      var id = ++cleanSeq;
+      var payload = makePayload(id);
+      var li = document.createElement("li");
+      li.textContent = "Clean item " + id + " (click)";
+      li.addEventListener("click", function () {
+        var data = cleanPayloads.get(li);
+        cleanMeta.textContent = data
+          ? "Item " + id + " looks up " + data.length + " chunks in the WeakMap."
+          : "Item " + id + " has no payload.";
+      });
+      cleanPayloads.set(li, payload);
+      cleanList.appendChild(li);
+      renderCleanMeta();
+    }
+
+    function renderCleanMeta() {
+      cleanMeta.innerHTML = "On the page: <strong>" + cleanList.children.length +
+        "</strong>. No array retains removed nodes.";
+    }
+
+    document.getElementById("clean-add").addEventListener("click", addClean);
+    document.getElementById("clean-add-5").addEventListener("click", function () {
+      for (var i = 0; i < 5; i++) addClean();
+    });
+    document.getElementById("clean-remove").addEventListener("click", function () {
+      var li = cleanList.lastElementChild;
+      if (li) li.remove();
+      renderCleanMeta();
+    });
+    document.getElementById("clean-remove-all").addEventListener("click", function () {
+      while (cleanList.firstChild) cleanList.firstChild.remove();
+      renderCleanMeta();
+    });
+    renderCleanMeta();
+  </script>
+</body>
+</html>
